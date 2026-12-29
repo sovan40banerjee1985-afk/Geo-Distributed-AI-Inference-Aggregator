@@ -1,0 +1,98 @@
+geo aware load balancing
+: routing to the nearest or cheapest region
+[ here we have to use two types of routing
+1. static routing ( depends on models server distances and costs )
+2. dynamic routing ( depended on server loads and queues dept)
+
+
+dynamic request batching
+: grouping incoming prompts for throughput
+[ for request batching we are going to use queue with timeout ]
+[ will use bounded spillover queue -> max depth or max wait SLA
+then circuit break / fallback to an alternate model/region then 429 / shed load with retry after
+
+separate token-bucket admission ( request / token rate ) from concurrency/batch size caps ( what actually fits in VRAM )
+
+
+kv cache synchronization
+: sharing cached context across regions
+[ this one we are storing mathematical calculation for creating next tokens instead of re-calculating everything]
+[ for saving time and compute powers ]
+
+
+fallback logic and circuit breaker
+: handling model and region failures
+
+
+distributed consensus
+: maintaining consistent global state / rate limits across nodes
+
+
+currently have 2 database tables
+1. for storing the model severs info [ eg. destination location and healths]
+2. for auditing
+
+
+tables
+
+Endpoints     and      Inference audit logs
+
+
+
+Endpoints
+id
+url
+regions name
+current_health_status
+
+
+
+Inference audit logs
+id
+user_id
+timestamp
+model_id
+latency
+tokens_used
+input_token_cost
+output_token_cost
+total_cost
+
+
+
+routing alog discuss
+1. user location ( eg. distance )
+2. Model servers ( distance for calculating distance before sending request )
+3. Cost ( like we will send that where cost will be low )
+4. queued dept
+5. model capability
+6. cold starts
+7. KV cache locality
+
+use this:
+first Filter by health + circuit breaker state + context/model support
+
+rank remaining candidates by a weighted cost function ( expected TTFT + queue wait + per-token-price - cache-hit bonus )
+
+
+kv cache state sharing [ going to store that in redis or dynamo db ]
+1. eventual consistency [ redis and dynamo db ]
+( when we will route our request to model server with that we will send the state with that to model so our server model doesnt have to re-calculate every time )
+2. if request latency or failed numbers increased then we will call circuit breaker then use our fallback
+3. rate-limiter for that we will use the redis cluster and lua scripts for handle concurrent ( like at the time of batch processing we will limit the number of request [ based on the size for that we are going to use token bucket algo ] )
+like if request came after hitting the limit instead of rejecting that we will send that to another server queue
+
+better things to add:
+
+Store prefix-cache metadata / routing affinity [
+prefix_hash -> worker_id / region ]
+in redis with a short TTL , not raw kv tensors
+]
+cos KV cache tensors are hug and tied to model weights/attention layouts.
+and shipping them over the network to another region and letting them be eventually consistent in Redis/DynamoDB usually cost more latency than recomputing the prompt
+
+[
+use prefix-aware routing ( stick repeat sessions to the same GPU pool) and local GPU/NVLink/RDMA KV reuse inside a cluster
+]
+[
+keep cross-region sharing limited to prompt/response caches (exact or semantic) if consistency can be relaxed.

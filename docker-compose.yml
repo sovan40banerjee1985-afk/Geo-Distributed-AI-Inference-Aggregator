@@ -1,0 +1,99 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: inference_aggregator
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d inference_aggregator"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: .
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/inference_aggregator
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  worker-us-east:
+    build: .
+    environment:
+      REGION_CODE: us-east
+      MODEL_ID: simulated-llm
+      BASE_LATENCY_MS: 80
+      COLD_PREFIX_PENALTY_MS: 250
+      INPUT_COST_PER_1K: "0.000500"
+      OUTPUT_COST_PER_1K: "0.001500"
+      MAX_CONCURRENCY: 8
+      FAIL_RATE: "0"
+      FORCE_DOWN: "false"
+    ports:
+      - "8101:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker-eu-west:
+    build: .
+    environment:
+      REGION_CODE: eu-west
+      MODEL_ID: simulated-llm
+      BASE_LATENCY_MS: 110
+      COLD_PREFIX_PENALTY_MS: 250
+      INPUT_COST_PER_1K: "0.000550"
+      OUTPUT_COST_PER_1K: "0.001600"
+      MAX_CONCURRENCY: 8
+      FAIL_RATE: "0"
+      FORCE_DOWN: "false"
+    ports:
+      - "8102:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  worker-ap-south:
+    build: .
+    environment:
+      REGION_CODE: ap-south
+      MODEL_ID: simulated-llm
+      BASE_LATENCY_MS: 140
+      COLD_PREFIX_PENALTY_MS: 250
+      INPUT_COST_PER_1K: "0.000520"
+      OUTPUT_COST_PER_1K: "0.001550"
+      MAX_CONCURRENCY: 8
+      FAIL_RATE: "0"
+      FORCE_DOWN: "false"
+    ports:
+      - "8103:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  postgres_data:
