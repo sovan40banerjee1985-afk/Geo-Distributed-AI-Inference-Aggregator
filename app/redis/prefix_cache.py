@@ -1,8 +1,8 @@
 """Short-lived Redis routing affinity and live worker queue-depth helpers."""
 
-import os
-
 from redis.asyncio import Redis
+
+from app.core.config import get_settings
 
 
 class PrefixCache:
@@ -52,4 +52,4 @@ class PrefixCache:
 
 
 def create_redis_client(url: str | None = None) -> Redis:
-    return Redis.from_url(url or os.getenv("REDIS_URL", "redis://localhost:6379/0"), decode_responses=True)
+    return Redis.from_url(url or get_settings().redis_url, decode_responses=True)

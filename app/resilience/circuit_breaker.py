@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, TypeVar
 
 T = TypeVar("T")
+logger = logging.getLogger("gateway.breaker")
 
 
 @dataclass
@@ -24,6 +26,8 @@ class CircuitBreaker:
 
     async def _set_state(self, state: str, reason: str) -> None:
         old, self.state = self.state, state
+        if old != state:
+            logger.warning("breaker.transition", extra={"status": state, "from_state": old})
         if old != state and self.on_transition:
             await self.on_transition(old, state, reason)
 

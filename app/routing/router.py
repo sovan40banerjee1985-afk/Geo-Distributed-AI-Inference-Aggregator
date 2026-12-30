@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import math
+import logging
 from dataclasses import dataclass
 from typing import Iterable
 
 from app.db.models import Endpoint
 from app.redis.prefix_cache import PrefixCache
+
+logger = logging.getLogger("gateway.routing")
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -53,7 +56,19 @@ class EndpointRouter:
             if affinity:
                 score -= self.cache_bonus
             ranked.append(ScoredEndpoint(endpoint, score, distance, depth, affinity))
-        return sorted(ranked, key=lambda item: item.score)
+        ranked.sort(key=lambda item: item.score)
+        if ranked:
+            best = ranked[0]
+            logger.info("routing.candidates_scored", extra={"model_id": best.endpoint.model_id,
+                                                             "region_code": best.endpoint.region_code,
+                                                             "endpoint_id": str(best.endpoint.id),
+                                                             "candidate_count": len(ranked), "score": round(best.score, 3),
+                                                             "distance_km": round(best.distance_km, 2),
+                                                             "queue_depth": best.queue_depth,
+                                                             "cache_affinity": best.cache_affinity})
+        else:
+            logger.warning("routing.no_healthy_candidate")
+        return ranked
 
     async def choose(self, endpoints: Iterable[Endpoint], *, latitude: float, longitude: float,
                      prefix_hash: str | None = None) -> ScoredEndpoint | None:

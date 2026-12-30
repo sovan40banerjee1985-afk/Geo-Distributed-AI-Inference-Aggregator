@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-smoke:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: inference_aggregator
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d inference_aggregator"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/inference_aggregator
+      REDIS_URL: redis://127.0.0.1:6379/0
+      WORKER_US_EAST_URL: http://127.0.0.1:8101
+      WORKER_EU_WEST_URL: http://127.0.0.1:8102
+      WORKER_AP_SOUTH_URL: http://127.0.0.1:8103
+      RATE_LIMIT_CAPACITY: "1000"
+      RATE_LIMIT_REFILL_PER_SECOND: "1000"
+      BREAKER_FAILURE_THRESHOLD: "3"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+      - name: Apply database migrations
+        run: alembic upgrade head
+      - name: Run pytest
+        run: pytest -q
+      - name: Start mock workers
+        shell: bash
+        run: |
+          REGION_CODE=us-east MODEL_ID=simulated-llm BASE_LATENCY_MS=20 COLD_PREFIX_PENALTY_MS=0 python -m uvicorn workers.mock_server:app --host 127.0.0.1 --port 8101 > /tmp/worker-us-east.log 2>&1 &
+          REGION_CODE=eu-west MODEL_ID=simulated-llm BASE_LATENCY_MS=25 COLD_PREFIX_PENALTY_MS=0 python -m uvicorn workers.mock_server:app --host 127.0.0.1 --port 8102 > /tmp/worker-eu-west.log 2>&1 &
+          REGION_CODE=ap-south MODEL_ID=simulated-llm BASE_LATENCY_MS=30 COLD_PREFIX_PENALTY_MS=0 python -m uvicorn workers.mock_server:app --host 127.0.0.1 --port 8103 > /tmp/worker-ap-south.log 2>&1 &
+          for port in 8101 8102 8103; do
+            for attempt in $(seq 1 40); do
+              if curl -fsS "http://127.0.0.1:${port}/health" >/dev/null; then break; fi
+              sleep 0.25
+            done
+            curl -fsS "http://127.0.0.1:${port}/health" >/dev/null
+          done
+      - name: Seed endpoints and start gateway
+        shell: bash
+        run: |
+          python -m app.db.seed
+          python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 > /tmp/gateway.log 2>&1 &
+          for attempt in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8000/metrics >/dev/null; then break; fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:8000/metrics >/dev/null
+      - name: Run short smoke benchmarks and create report artifacts
+        run: |
+          python -m benchmarks.run_ab baseline --requests 12 --rps 12 --concurrency 4 --retry-ratio 0.1 --burst-every 0 --outage-after 0.2 --outage-duration 0.3
+          python -m benchmarks.run_ab aggregator --requests 12 --rps 12 --concurrency 4 --retry-ratio 0.1 --burst-every 0 --outage-after 0.2 --outage-duration 0.3
+          python -m benchmarks.report
+          test -s benchmarks/results/baseline.json
+          test -s benchmarks/results/aggregator.json
+          test -s benchmarks/results/latest_summary.json
+          test -s benchmarks/results/latest_summary.md
+      - name: Upload smoke benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gateway-smoke-benchmark
+          path: benchmarks/results/
+          if-no-files-found: warn

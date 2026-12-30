@@ -1,7 +1,9 @@
 """Async, idempotent database operations."""
 
+from datetime import datetime
 from uuid import UUID
 
+from sqlalchemy import desc, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,3 +45,34 @@ async def record_health_event(session: AsyncSession, event: EndpointHealthEventW
 async def get_endpoint(session: AsyncSession, endpoint_id: UUID) -> Endpoint | None:
     """Fetch an endpoint by ID."""
     return await session.get(Endpoint, endpoint_id)
+
+
+async def list_audit_logs(
+    session: AsyncSession,
+    *,
+    request_id: str | None = None,
+    user_id: str | None = None,
+    status: str | None = None,
+    start_at: datetime | None = None,
+    end_at: datetime | None = None,
+    limit: int = 100,
+) -> list[InferenceAuditLog]:
+    """Query audit rows by safe debugging filters, newest first, with a bounded result size."""
+    if not 1 <= limit <= 1000:
+        raise ValueError("limit must be between 1 and 1000")
+    if start_at and end_at and start_at > end_at:
+        raise ValueError("start_at must not be after end_at")
+    stmt = select(InferenceAuditLog)
+    if request_id is not None:
+        stmt = stmt.where(InferenceAuditLog.request_id == request_id)
+    if user_id is not None:
+        stmt = stmt.where(InferenceAuditLog.user_id == user_id)
+    if status is not None:
+        stmt = stmt.where(InferenceAuditLog.status == status)
+    if start_at is not None:
+        stmt = stmt.where(InferenceAuditLog.created_at >= start_at)
+    if end_at is not None:
+        stmt = stmt.where(InferenceAuditLog.created_at <= end_at)
+    stmt = stmt.order_by(desc(InferenceAuditLog.created_at)).limit(limit)
+    result = await session.execute(stmt)
+    return list(result.scalars().all())

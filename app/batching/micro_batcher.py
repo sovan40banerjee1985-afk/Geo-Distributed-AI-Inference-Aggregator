@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any
+
+logger = logging.getLogger("gateway.batching")
 
 
 @dataclass
@@ -31,6 +34,8 @@ class MicroBatcher:
         async with lock:
             queue = self._queues.setdefault(key, [])
             queue.append(item)
+            logger.debug("batch.item_queued", extra={"model_id": model_id, "region_code": region_code,
+                                                      "queue_depth": len(queue)})
             if len(queue) >= self.max_batch_size:
                 self._flush_locked(key)
             elif key not in self._timers:
@@ -48,6 +53,10 @@ class MicroBatcher:
         if timer and timer is not asyncio.current_task():
             timer.cancel()
         items = self._queues.pop(key, [])
+        if items:
+            wait_ms = max((time.perf_counter() - item.enqueued_at) * 1000 for item in items)
+            logger.info("batch.flushed", extra={"model_id": key[0], "region_code": key[1],
+                                                  "batch_size": len(items), "batch_wait_ms": round(wait_ms, 3)})
         # The gateway dispatches each completion independently after this shared release.
         for item in items:
             if not item.future.done():
