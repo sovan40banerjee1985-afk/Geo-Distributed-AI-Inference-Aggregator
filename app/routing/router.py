@@ -41,14 +41,23 @@ class EndpointRouter:
 
     async def rank(self, endpoints: Iterable[Endpoint], *, latitude: float, longitude: float,
                    prefix_hash: str | None = None) -> list[ScoredEndpoint]:
-        affinity_worker = await self.prefix_cache.get_worker(prefix_hash) if prefix_hash else None
+        affinity_worker = None
+        if prefix_hash:
+            try:
+                affinity_worker = await self.prefix_cache.get_worker(prefix_hash)
+            except Exception as exc:
+                logger.warning("routing.prefix_cache_bypassed", extra={"error_type": type(exc).__name__})
         ranked = []
         for endpoint in endpoints:
             if endpoint.current_health_status.lower() not in {"healthy", "up", "ok"}:
                 continue
             if endpoint.circuit_state.lower() not in {"closed", "half_open"}:
                 continue
-            depth = await self.prefix_cache.get_queue_depth(str(endpoint.id))
+            try:
+                depth = await self.prefix_cache.get_queue_depth(str(endpoint.id))
+            except Exception as exc:
+                logger.warning("routing.queue_depth_unavailable", extra={"error_type": type(exc).__name__})
+                depth = 0
             distance = haversine_km(latitude, longitude, float(endpoint.region_lat), float(endpoint.region_lon))
             price = float(endpoint.input_cost_per_1k) + float(endpoint.output_cost_per_1k)
             affinity = affinity_worker == str(endpoint.id)

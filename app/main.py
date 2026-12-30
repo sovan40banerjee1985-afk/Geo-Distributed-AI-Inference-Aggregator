@@ -21,6 +21,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        await gateway_routes._batcher.shutdown(settings.audit_shutdown_timeout_seconds)
         await gateway_routes._audit.close(settings.audit_shutdown_timeout_seconds)
         if gateway_routes._http is not None:
             await gateway_routes._http.aclose()

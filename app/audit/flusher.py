@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
+import os
+from pathlib import Path
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable
@@ -18,13 +21,19 @@ class AuditQueueEntry:
     audit: object
     attempts: int = 0
     trace_id: str | None = None
+    from_spool: bool = False
+    spool_file: str | None = None
 
 
 class AuditFlusher:
-    def __init__(self, session_factory: Callable, max_queue_size: int = 10_000, max_retry_attempts: int = 3):
+    def __init__(self, session_factory: Callable, max_queue_size: int = 10_000, max_retry_attempts: int = 3,
+                 spool_path: str | Path = "audit-spool.jsonl", spool_max_bytes: int = 10 * 1024 * 1024):
         if max_queue_size < 1 or max_retry_attempts < 0:
             raise ValueError("queue size must be positive and retry count non-negative")
         self.session_factory = session_factory
+        self.spool_path = Path(spool_path)
+        self.spool_max_bytes = spool_max_bytes
+        self._spool_lock = asyncio.Lock()
         self.queue: asyncio.Queue[AuditQueueEntry] = asyncio.Queue(maxsize=max_queue_size)
         self.dropped = 0
         self.spilled = 0
@@ -37,6 +46,40 @@ class AuditFlusher:
         self.dlq: deque[AuditQueueEntry] = deque(maxlen=max_queue_size)
         self._task: asyncio.Task | None = None
         self._stopping = False
+
+    @property
+    def spool_bytes(self) -> int:
+        return sum(path.stat().st_size for path in (self.spool_path, self.spool_path.with_suffix(self.spool_path.suffix + ".1")) if path.exists())
+
+    def _append_spool(self, entry: AuditQueueEntry) -> bool:
+        row = entry.audit.model_dump(mode="json")
+        row["_attempts"] = entry.attempts
+        encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode()
+        if len(encoded) > self.spool_max_bytes:
+            return False
+        self.spool_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.spool_bytes + len(encoded) > self.spool_max_bytes:
+            rotated = self.spool_path.with_suffix(self.spool_path.suffix + ".1")
+            try: rotated.unlink()
+            except FileNotFoundError: pass
+            if self.spool_path.exists(): os.replace(self.spool_path, rotated)
+            # Keep newest data while preserving the hard cap.
+            if rotated.exists() and rotated.stat().st_size + len(encoded) > self.spool_max_bytes:
+                self.dropped += len(rotated.read_text(encoding="utf-8").splitlines())
+                rotated.unlink()
+        with self.spool_path.open("ab") as handle:
+            handle.write(encoded)
+        return True
+
+    async def _spool(self, entry: AuditQueueEntry) -> bool:
+        async with self._spool_lock:
+            ok = self._append_spool(entry)
+        if ok:
+            self.spilled += 1
+            logger.warning("audit.queue_spilled", extra={**self._context(entry), "spool_bytes": self.spool_bytes})
+        else:
+            self._dead_letter(entry, "audit_spool_full")
+        return ok
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -60,13 +103,9 @@ class AuditFlusher:
             self.queue.put_nowait(entry)
             return True
         except asyncio.QueueFull:
-            if len(self._spill) < self._spill.maxlen:
-                self._spill.append(entry)
-                self.spilled += 1
-                logger.warning("audit.queue_spilled", extra={"dlq_count": len(self.dlq),
-                                                              "dropped_count": self.dropped})
-            else:
-                self._dead_letter(entry, "queue_and_spill_full")
+            # enqueue is synchronous; local disk append is deliberately bounded by spool_max_bytes.
+            if not self._append_spool(entry): self._dead_letter(entry, "audit_spool_full")
+            else: self.spilled += 1
             return False
 
     def _dead_letter(self, entry: AuditQueueEntry, reason: str) -> None:
@@ -82,13 +121,19 @@ class AuditFlusher:
                                                          "error_type": reason})
 
     async def _run(self) -> None:
-        while not self._stopping or not self.queue.empty() or self._spill:
+        while not self._stopping or not self.queue.empty() or self._spill or self.spool_bytes:
             try:
                 entry = self.queue.get_nowait()
                 from_queue = True
             except asyncio.QueueEmpty:
                 if self._spill:
                     entry = self._spill.popleft()
+                    from_queue = False
+                elif self.spool_bytes:
+                    entry = await self._pop_spool()
+                    if entry is None:
+                        await asyncio.sleep(.25)
+                        continue
                     from_queue = False
                 else:
                     await asyncio.sleep(.02)
@@ -105,15 +150,18 @@ class AuditFlusher:
                 logger.error("audit.write_failed", extra={"retry_count": entry.attempts,
                                                             "dlq_count": len(self.dlq),
                                                             "error_type": type(exc).__name__})
-                if entry.attempts <= self.max_retry_attempts and len(self._spill) < self._spill.maxlen:
+                if entry.from_spool or entry.attempts <= self.max_retry_attempts:
                     self.retry_count += 1
-                    self._spill.append(entry)
+                    if not entry.from_spool:
+                        await self._spool(entry)
                     logger.warning("audit.write_retry_scheduled", extra={"retry_count": entry.attempts,
                                                                            "dlq_count": len(self.dlq)})
                     await asyncio.sleep(min(.05 * (2 ** (entry.attempts - 1)), .5))
                 else:
                     self._dead_letter(entry, "write_failed_or_retry_queue_full")
             else:
+                if entry.from_spool:
+                    await self._ack_spool(entry.spool_file)
                 logger.debug("audit.write_succeeded", extra={"retry_count": entry.attempts,
                                                               "dlq_count": len(self.dlq)})
             finally:
@@ -121,6 +169,28 @@ class AuditFlusher:
                 reset_log_context(context_token)
                 if from_queue:
                     self.queue.task_done()
+
+    async def _pop_spool(self) -> AuditQueueEntry | None:
+        async with self._spool_lock:
+            rotated = self.spool_path.with_suffix(self.spool_path.suffix + ".1")
+            source = rotated if rotated.exists() else self.spool_path
+            if not source.exists(): return None
+            lines = source.read_text(encoding="utf-8").splitlines()
+            if not lines: return None
+            first = lines[0]
+        from app.db.schemas import AuditLogWrite
+        raw = json.loads(first)
+        attempts = int(raw.pop("_attempts", 0))
+        return AuditQueueEntry(AuditLogWrite.model_validate(raw), attempts=attempts, from_spool=True, spool_file=str(source))
+
+    async def _ack_spool(self, spool_file: str | None = None) -> None:
+        async with self._spool_lock:
+            source = Path(spool_file) if spool_file else self.spool_path
+            if not source.exists(): return
+            lines = source.read_text(encoding="utf-8").splitlines()
+            tmp = source.with_suffix(source.suffix + ".tmp")
+            tmp.write_text("\n".join(lines[1:]) + ("\n" if len(lines) > 1 else ""), encoding="utf-8")
+            os.replace(tmp, source)
 
     @property
     def pending_count(self) -> int:

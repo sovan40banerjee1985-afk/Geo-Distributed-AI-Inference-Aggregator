@@ -26,6 +26,7 @@ from app.routing.router import EndpointRouter
 from app.batching.micro_batcher import MicroBatcher
 from app.resilience.circuit_breaker import CircuitBreaker
 from app.audit.flusher import AuditFlusher
+from app.resilience.queue_fallback import LocalFallbackLimiter
 from app.core.config import get_settings
 from app.core.logging import bind_log_context, reset_log_context, update_log_context
 
@@ -35,6 +36,7 @@ logger = logging.getLogger("gateway.api")
 router = APIRouter()
 _redis = create_redis_client()
 _limiter = RedisTokenBucket(_redis, settings.rate_limit_capacity, settings.rate_limit_refill_per_second)
+_fallback_limiter = LocalFallbackLimiter(settings.rate_limit_capacity, settings.rate_limit_refill_per_second)
 _cache = PrefixCache(_redis, ttl_seconds=settings.prefix_cache_ttl_seconds)
 _endpoint_router = EndpointRouter(_cache)
 _batcher = MicroBatcher(settings.max_batch_size, settings.flush_timeout_ms)
@@ -64,10 +66,11 @@ class CompletionRequest(BaseModel):
 
 def configure_gateway(*, redis=None, http_client=None, batcher=None, router_impl=None, audit_flusher=None) -> None:
     """Dependency injection hook for applications and tests."""
-    global _redis, _limiter, _cache, _endpoint_router, _batcher, _http, _audit
+    global _redis, _limiter, _fallback_limiter, _cache, _endpoint_router, _batcher, _http, _audit
     if redis is not None:
         _redis = redis
         _limiter = RedisTokenBucket(redis, settings.rate_limit_capacity, settings.rate_limit_refill_per_second)
+        _fallback_limiter = LocalFallbackLimiter(settings.rate_limit_capacity, settings.rate_limit_refill_per_second)
         _cache = PrefixCache(redis, ttl_seconds=settings.prefix_cache_ttl_seconds)
         _endpoint_router = router_impl or EndpointRouter(_cache)
     if router_impl is not None: _endpoint_router = router_impl
@@ -120,7 +123,11 @@ async def completions(body: CompletionRequest, request: Request, response: Respo
                       session: AsyncSession = Depends(get_session)):
     started = time.perf_counter()
     request_id = x_request_id or idempotency_key or getattr(request.state, "request_id", None) or str(uuid4())
-    cached = await _redis.get(f"inference:idempotency:{request_id}")
+    try:
+        cached = await _redis.get(f"inference:idempotency:{request_id}")
+    except Exception as exc:
+        cached = None
+        logger.warning("completion.idempotency_cache_bypassed", extra={"error_type": type(exc).__name__})
     if cached:
         data = json.loads(cached)
         response.headers["X-Idempotent-Replay"] = "true"
@@ -135,7 +142,11 @@ async def completions(body: CompletionRequest, request: Request, response: Respo
     if not ranked: raise HTTPException(503, "no healthy inference endpoints available")
     chosen = ranked[0].endpoint
     admission_region = chosen.region_code
-    limit = await _limiter.acquire(f"inference:admission:{admission_region}:{body.user_id}")
+    try:
+        limit = await _limiter.acquire(f"inference:admission:{admission_region}:{body.user_id}")
+    except Exception as exc:
+        logger.warning("limiter.redis_unavailable", extra={"error_type": type(exc).__name__})
+        limit = await _fallback_limiter.acquire(f"inference:admission:{admission_region}:{body.user_id}")
     if not limit.allowed:
         _metrics["rejected_total"] += 1
         response.headers["Retry-After"] = str(max(1, (limit.retry_after_ms + 999) // 1000))
@@ -147,7 +158,8 @@ async def completions(body: CompletionRequest, request: Request, response: Respo
     _metrics["requests_total"] += 1
     candidates = [r.endpoint for r in ranked[1:]]
     queued_endpoint_ids = [str(chosen.id)]
-    await _cache.increment_queue(queued_endpoint_ids[0])
+    try: await _cache.increment_queue(queued_endpoint_ids[0])
+    except Exception as exc: logger.warning("routing.queue_depth_unavailable", extra={"error_type": type(exc).__name__})
     log_token = bind_log_context(request_id=request_id, model_id=body.model, region_code=chosen.region_code,
                                  endpoint_id=str(chosen.id), status="admitted")
     logger.info("completion.routed", extra={"model_id": body.model, "region_code": chosen.region_code,
@@ -161,7 +173,8 @@ async def completions(body: CompletionRequest, request: Request, response: Respo
             candidates = [ep for ep in candidates if await _breaker(ep).allow()]
             if not candidates: raise HTTPException(503, "all inference circuits are open")
             chosen = candidates.pop(0)
-            await _cache.increment_queue(str(chosen.id))
+            try: await _cache.increment_queue(str(chosen.id))
+            except Exception: pass
             queued_endpoint_ids.append(str(chosen.id))
             update_log_context(region_code=chosen.region_code, endpoint_id=str(chosen.id), status="admitted")
             primary_breaker = _breaker(chosen)
@@ -177,7 +190,8 @@ async def completions(body: CompletionRequest, request: Request, response: Respo
                                                                "error_type": type(primary_error).__name__})
             if not candidates: raise HTTPException(502, "inference worker failed") from primary_error
             used = candidates[0]
-            await _cache.increment_queue(str(used.id))
+            try: await _cache.increment_queue(str(used.id))
+            except Exception: pass
             queued_endpoint_ids.append(str(used.id))
             update_log_context(region_code=used.region_code, endpoint_id=str(used.id), status="fallback")
             fallback_breaker = _breaker(used)
@@ -199,7 +213,9 @@ async def completions(body: CompletionRequest, request: Request, response: Respo
         out_cost = Decimal(output_tokens) * Decimal(used.output_cost_per_1k) / 1000
         elapsed = int((time.perf_counter() - started) * 1000)
         data.update({"request_id": request_id, "region_code": used.region_code, "fallback": fallback})
-        await _cache.set_worker(body.get_prefix_hash(), str(used.id)) if body.get_prefix_hash() else None
+        if body.get_prefix_hash():
+            try: await _cache.set_worker(body.get_prefix_hash(), str(used.id))
+            except Exception as exc: logger.warning("routing.prefix_cache_write_bypassed", extra={"error_type": type(exc).__name__})
         response.headers["X-Request-Id"] = request_id
         response.headers["X-Region-Code"] = used.region_code
         response.headers["X-Cache-Hit"] = str(bool(data.get("cache_hit", not data.get("cold_prefix", True)))).lower()
@@ -219,11 +235,13 @@ async def completions(body: CompletionRequest, request: Request, response: Respo
             output_tokens=output_tokens, input_token_cost=in_cost, output_token_cost=out_cost, total_cost=in_cost + out_cost,
             created_at=datetime.now(timezone.utc)))
         serialized = json.dumps(data, separators=(",", ":"))
-        await _redis.set(f"inference:idempotency:{request_id}", serialized, ex=settings.idempotency_ttl_seconds)
+        try: await _redis.set(f"inference:idempotency:{request_id}", serialized, ex=settings.idempotency_ttl_seconds)
+        except Exception as exc: logger.warning("completion.idempotency_cache_write_bypassed", extra={"error_type": type(exc).__name__})
         return data
     finally:
         for endpoint_id in queued_endpoint_ids:
-            await _cache.decrement_queue(endpoint_id)
+            try: await _cache.decrement_queue(endpoint_id)
+            except Exception: pass
         reset_log_context(log_token)
 
 
@@ -240,5 +258,9 @@ async def metrics() -> Response:
              f"gateway_audit_failed_total {_audit.failed}", "# TYPE gateway_audit_retry_total counter",
              f"gateway_audit_retry_total {_audit.retry_count}", "# TYPE gateway_audit_dead_letter_total counter",
              f"gateway_audit_dead_letter_total {_audit.dead_lettered}", "# TYPE gateway_audit_dlq_depth gauge",
-             f"gateway_audit_dlq_depth {len(_audit.dlq)}"]
+             f"gateway_audit_dlq_depth {len(_audit.dlq)}", "# TYPE audit_spool_bytes gauge",
+             f"audit_spool_bytes {_audit.spool_bytes}", "# TYPE audit_dropped_total counter",
+             f"audit_dropped_total {_audit.dropped}", "# TYPE gateway_limiter_degraded_mode gauge",
+             f"gateway_limiter_degraded_mode {int(_fallback_limiter.degraded_mode)}", "# TYPE gateway_limiter_degraded_total counter",
+             f"gateway_limiter_degraded_total {_fallback_limiter.degraded_total}"]
     return Response("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4; charset=utf-8")
